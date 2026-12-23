@@ -77,7 +77,7 @@ localparam DIVL = 24;                    // divider pipeline length
 
 localparam S_WAIT = 0, S_RD = 1, S_RDATA = 2, S_CHECK = 3, S_FILLSET = 4, S_FILL = 5,
            S_REPORT = 6, S_RPT2 = 7, S_RPT3 = 8, S_RPT4 = 9,
-           S_LOADRD = 10, S_LOADDATA = 11, S_CLEAR = 12, S_SCANA = 13, S_SCANW = 14, S_SCANB = 15,
+           S_LOADDATA = 11, S_CLEAR = 12, S_SCANA = 13, S_SCANW = 14, S_SCANB = 15,
            S_TRILOAD = 16, S_RASTER = 17, S_DRAIN = 18, S_OUTPRE = 19, S_OUTSTART = 20, S_OUTRUN = 21,
            S_NEXTTILE = 22, S_TAGCLR = 23, S_ROWSCAN = 24, S_TILESCAN = 25, S_TLOAD = 26, S_CPRD = 27, S_CPW0 = 28, S_CPW1 = 29, S_CPW2 = 30, S_RPTA = 31, S_RPTB = 32;
 
@@ -95,6 +95,10 @@ reg [63:0] w0, w1, w2, w3, w5, w6, w7, w9, w10;
 reg [31:0] done_seq, beat, cycles, pixels;
 reg [11:0] x, y;
 reg [31:0] rowbase;
+reg [9:0] tri_left;   // records still to issue, independent of return counters t/lw
+reg [6:0] fill_left;
+wire [11:0] fill_words = {1'b0, w2[43:33]} + {11'd0, w2[32]} - {1'b0, x[11:1]};
+wire [6:0] fill_len = fill_words > 12'd64 ? 7'd64 : fill_words[6:0];
 
 // ---------------------------------------------------------------- triangle memories
 reg [63:0] tri_mem [0:16383];  // 512 triangles x 32 words
@@ -703,7 +707,6 @@ assign out_ra = (st == S_OUTPRE) ? 9'd0 : (oacc || st == S_OUTSTART) ? out_idx +
 
 // ---------------------------------------------------------------- cache refill
 reg  [1:0] rf_cnt;
-reg  [2:0] rf_wait;
 
 // ---------------------------------------------------------------- main state machine
 always @(posedge clk) begin
@@ -769,14 +772,10 @@ always @(posedge clk) begin
 				tg_wa <= wa4[12:3];
 				tg_wd <= {1'b1, wa4[28:12]};
 				tg_we <= 1;
-				rf_wait <= 0;
 				rf_st <= 3;
 			end
 		end
-		3: begin
-			rf_wait <= rf_wait + 1'd1;
-			if (rf_wait == 3'd4) rf_st <= 4;
-		end
+		3: rf_st <= 4;      // commit registered data and tag writes before reading T4
 		4: rf_st <= 5;      // T4's texel is being read
 		5: rf_st <= 0;      // and goes to T4, while T3's is read
 	endcase
@@ -850,7 +849,12 @@ always @(posedge clk) begin
 				toff <= 0;
 				zdelta <= w9[31:0] - w6[31:0];
 				clr <= 0;
-				st <= S_TAGCLR;
+				tri_left <= w5[41:32];
+				lw <= 0;
+				ddr_addr <= w5[31:3];
+				ddr_burst <= w5[47:32] == 1 ? 8'd32 : 8'd64;
+				ddr_rd <= 1;
+				st <= S_LOADDATA;
 			end
 			else if (w0[31:0] != done_seq && w1[35] && w5[9:0] != 0 && w5[25:16] != 0) begin
 				csrc <= w2[31:0]; cdst <= w3[31:0];
@@ -870,70 +874,70 @@ always @(posedge clk) begin
 			end
 		end
 
-		// ---- fill (step 1)
+		// Keep the command stable through stalls and never cross the row end.
 		S_FILLSET: begin
 			ddr_addr <= rowbase[31:3] + x[11:1];
 			ddr_din <= {w3[31:0], w3[31:0]};
-			ddr_burst <= 8'd1;
+			ddr_burst <= {1'b0, fill_len};
+			fill_left <= fill_len;
 			ddr_we <= 1;
 			st <= S_FILL;
 		end
 
 		S_FILL: if (!ddr_busy) begin
-			ddr_we <= 0;
-			if (x + 12'd2 >= w2[43:32]) begin
-				x <= w2[11:0];
-				if (y + 12'd1 >= w2[59:48]) begin
-					done_seq <= w0[31:0];
-					st <= S_REPORT;
-				end
-				else begin
+			fill_left <= fill_left - 1'd1;
+			x <= x + 12'd2;
+			if (fill_left == 1) begin
+				ddr_we <= 0;
+				st <= S_FILLSET;
+				if (x + 13'd2 >= {1'b0, w2[43:32]}) begin
+					x <= w2[11:0];
 					y <= y + 1'd1;
 					rowbase <= rowbase + 32'd2560;
-					st <= S_FILLSET;
+					if (y + 12'd1 >= w2[59:48]) begin
+						done_seq <= w0[31:0];
+						st <= S_REPORT;
+					end
 				end
 			end
-			else begin
-				x <= x + 12'd2;
-				st <= S_FILLSET;
+		end
+
+		// Invalidate tags concurrently with list DMA. Short lists wait here
+		// for the remaining tags, long lists continue receiving after clear.
+		S_TAGCLR, S_LOADDATA: begin
+			if (!clr[10]) begin
+				tg_wa <= clr[9:0];
+				tg_wd <= 0;
+				tg_we <= 1;
+				clr <= clr + 1'd1;
 			end
-		end
+			if (st == S_TAGCLR && clr[10]) st <= S_ROWSCAN;
 
-		// ---- draw list: forget cached texels (the ARM may have changed them), copy the triangles in
-		S_TAGCLR: begin
-			tg_wa <= clr[9:0];
-			tg_wd <= 0;
-			tg_we <= 1;
-			clr <= clr + 1'd1;
-			if (clr == 11'd1023) st <= S_LOADRD;
-		end
-
-		S_LOADRD: begin
-			ddr_addr <= w5[31:3] + {t, 5'd0};
-			ddr_burst <= 8'd32;
-			ddr_rd <= 1;
-			lw <= 0;
+			// Ordered DDR responses, as in S_CPRD. Two records per request
+			// except for an odd final record. DDR busy limits outstanding reads.
 			if (ddr_rd && !ddr_busy) begin
-				ddr_rd <= 0;
-				st <= S_LOADDATA;
-			end
-		end
-
-		S_LOADDATA: if (ddr_dout_ready) begin
-			tri_wa <= {t, lw};
-			tri_wd <= ddr_dout;
-			tri_we <= 1;
-			bb_wa <= t;
-			bb_we <= (lw == 5'd6);
-			lw <= lw + 1'd1;
-			if (lw == 5'd31) begin
-				if (t == ntri) begin
-					ri <= 0; nrow <= 0; rv1 <= 0; rv2 <= 0;
-					st <= S_ROWSCAN;
-				end
+				if (tri_left <= 2) ddr_rd <= 0;
 				else begin
-					t <= t + 1'd1;
-					st <= S_LOADRD;
+					tri_left <= tri_left - 10'd2;
+					ddr_addr <= ddr_addr + 29'd64;
+					ddr_burst <= tri_left == 3 ? 8'd32 : 8'd64;
+				end
+			end
+			if (ddr_dout_ready) begin
+				tri_wa <= {t, lw};
+				tri_wd <= ddr_dout;
+				tri_we <= 1;
+				bb_wa <= t;
+				bb_we <= (lw == 5'd6);
+				lw <= lw + 1'd1;
+				if (lw == 5'd31) begin
+					if (t == ntri) begin
+						ri <= 0; nrow <= 0; rv1 <= 0; rv2 <= 0;
+						st <= clr[10] ? S_ROWSCAN : S_TAGCLR;
+					end
+					else begin
+						t <= t + 1'd1;
+					end
 				end
 			end
 		end
